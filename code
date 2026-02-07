@@ -1,0 +1,1194 @@
+import logging
+import sqlite3
+import json
+from datetime import datetime, timedelta
+from typing import List, Dict, Optional
+from enum import Enum
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+TELEGRAM_TOKEN = os.getenv('TELEGRAM_TOKEN')
+DB_FILE = "todo_interactive.db"
+
+try:
+    from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+    from telegram.ext import (
+        Application, CommandHandler, CallbackQueryHandler,
+        MessageHandler, filters, ContextTypes, ConversationHandler
+    )
+
+    TELEGRAM_AVAILABLE = True
+except ImportError:
+    TELEGRAM_AVAILABLE = False
+
+# Состояния для ConversationHandler
+(
+    WAITING_TASK_TITLE,
+    WAITING_DEADLINE,
+    WAITING_CATEGORY,
+    WAITING_REMINDER,
+    SELECTING_TASK_ACTION,
+    WAITING_NEW_DEADLINE
+) = range(6)
+
+# Настройка логирования
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+
+# БАЗА ДАННЫХ
+def init_db():
+    """Инициализация базы данных"""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+
+    # Пользователи
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        telegram_id TEXT UNIQUE,
+        username TEXT,
+        first_name TEXT,
+        last_name TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    ''')
+
+    # Категории пользователей
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS categories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        name TEXT,
+        color TEXT DEFAULT '#3498db',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(user_id, name),
+        FOREIGN KEY (user_id) REFERENCES users (id)
+    )
+    ''')
+
+    # Задачи
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        title TEXT NOT NULL,
+        description TEXT,
+        category_id INTEGER,
+        priority TEXT DEFAULT 'medium',
+        status TEXT DEFAULT 'active',
+        deadline DATE,
+        reminder_frequency TEXT DEFAULT 'daily',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        completed_at TIMESTAMP,
+        FOREIGN KEY (user_id) REFERENCES users (id),
+        FOREIGN KEY (category_id) REFERENCES categories (id)
+    )
+    ''')
+
+    # Статистика
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS stats (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        date DATE,
+        tasks_created INTEGER DEFAULT 0,
+        tasks_completed INTEGER DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(user_id, date)
+    )
+    ''')
+
+    conn.commit()
+    conn.close()
+
+
+# ==================== РАБОТА С БАЗОЙ ====================
+def get_connection():
+    """Получить соединение с БД"""
+    return sqlite3.connect(DB_FILE)
+
+
+def get_or_create_user(telegram_id: str, username: str = None,
+                       first_name: str = None, last_name: str = None):
+    """Получить или создать пользователя"""
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute('SELECT id FROM users WHERE telegram_id = ?', (telegram_id,))
+    result = cursor.fetchone()
+
+    if result:
+        user_id = result[0]
+    else:
+        cursor.execute('''
+        INSERT INTO users (telegram_id, username, first_name, last_name)
+        VALUES (?, ?, ?, ?)
+        ''', (telegram_id, username, first_name, last_name))
+        user_id = cursor.lastrowid
+
+        # Создаем запись статистики
+        today = datetime.now().strftime('%Y-%m-%d')
+        cursor.execute('''
+        INSERT OR IGNORE INTO stats (user_id, date)
+        VALUES (?, ?)
+        ''', (user_id, today))
+
+    conn.commit()
+    conn.close()
+    return user_id
+
+
+def get_user_categories(user_id: int):
+    """Получить категории пользователя"""
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute('''
+    SELECT id, name, color FROM categories 
+    WHERE user_id = ? 
+    ORDER BY name
+    ''', (user_id,))
+
+    categories = []
+    for row in cursor.fetchall():
+        cat_id, name, color = row
+        categories.append({
+            'id': cat_id,
+            'name': name,
+            'color': color
+        })
+
+    conn.close()
+    return categories
+
+
+def add_category(user_id: int, name: str):
+    """Добавить новую категорию"""
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    # Цвета для новых категорий (циклично)
+    colors = ['#1abc9c', '#16a085', '#27ae60', '#2980b9', '#8e44ad',
+              '#2c3e50', '#f39c12', '#d35400', '#c0392b', '#7f8c8d']
+
+    # Получаем количество существующих категорий для выбора цвета
+    cursor.execute('SELECT COUNT(*) FROM categories WHERE user_id = ?', (user_id,))
+    count = cursor.fetchone()[0]
+    color = colors[count % len(colors)]
+
+    try:
+        cursor.execute('''
+        INSERT INTO categories (user_id, name, color)
+        VALUES (?, ?, ?)
+        ''', (user_id, name, color))
+        category_id = cursor.lastrowid
+        conn.commit()
+        return category_id
+    except sqlite3.IntegrityError:
+        # Категория уже существует
+        cursor.execute('SELECT id FROM categories WHERE user_id = ? AND name = ?',
+                       (user_id, name))
+        result = cursor.fetchone()
+        return result[0] if result else None
+    finally:
+        conn.close()
+
+
+def add_task(user_id: int, title: str, deadline: str, category_id: int,
+             reminder_frequency: str = 'daily'):
+    """Добавить задачу"""
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    # Преобразуем дату из DD.MM.YYYY в YYYY-MM-DD
+    try:
+        deadline_date = datetime.strptime(deadline, '%d.%m.%Y').strftime('%Y-%m-%d')
+    except ValueError:
+        # Если формат неверный, используем сегодняшнюю дату
+        deadline_date = datetime.now().strftime('%Y-%m-%d')
+
+    cursor.execute('''
+    INSERT INTO tasks (user_id, title, deadline, category_id, reminder_frequency)
+    VALUES (?, ?, ?, ?, ?)
+    ''', (user_id, title, deadline_date, category_id, reminder_frequency))
+
+    task_id = cursor.lastrowid
+
+    # Обновляем статистику
+    today = datetime.now().strftime('%Y-%m-%d')
+    cursor.execute('''
+    UPDATE stats SET tasks_created = tasks_created + 1 
+    WHERE user_id = ? AND date = ?
+    ''', (user_id, today))
+
+    conn.commit()
+    conn.close()
+    return task_id
+
+
+def get_user_tasks(user_id: int, status: str = 'active'):
+    """Получить задачи пользователя, отсортированные по срочности"""
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute('''
+    SELECT 
+        t.id, 
+        t.title, 
+        t.deadline,
+        t.status,
+        c.name as category_name,
+        c.color as category_color,
+        t.reminder_frequency,
+        t.created_at
+    FROM tasks t
+    LEFT JOIN categories c ON t.category_id = c.id
+    WHERE t.user_id = ? AND t.status = ?
+    ORDER BY 
+        CASE 
+            WHEN t.deadline IS NULL THEN 1
+            ELSE 0
+        END,
+        t.deadline ASC,
+        t.created_at ASC
+    ''', (user_id, status))
+
+    tasks = []
+    for row in cursor.fetchall():
+        task_id, title, deadline, status, category_name, color, reminder, created_at = row
+        tasks.append({
+            'id': task_id,
+            'title': title,
+            'deadline': deadline,
+            'status': status,
+            'category': category_name,
+            'color': color,
+            'reminder': reminder,
+            'created_at': created_at
+        })
+
+    conn.close()
+    return tasks
+
+
+def update_task_status(task_id: int, user_id: int):
+    """Отметить задачу как выполненную"""
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    completed_at = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+    cursor.execute('''
+    UPDATE tasks 
+    SET status = 'done', completed_at = ?
+    WHERE id = ? AND user_id = ?
+    ''', (completed_at, task_id, user_id))
+
+    # Обновляем статистику
+    today = datetime.now().strftime('%Y-%m-%d')
+    cursor.execute('''
+    UPDATE stats SET tasks_completed = tasks_completed + 1 
+    WHERE user_id = ? AND date = ?
+    ''', (user_id, today))
+
+    conn.commit()
+    conn.close()
+    return cursor.rowcount > 0
+
+
+def update_task_deadline(task_id: int, user_id: int, new_deadline: str):
+    """Обновить дедлайн задачи"""
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    try:
+        # Преобразуем дату
+        deadline_date = datetime.strptime(new_deadline, '%d.%m.%Y').strftime('%Y-%m-%d')
+    except ValueError:
+        return False
+
+    cursor.execute('''
+    UPDATE tasks 
+    SET deadline = ?
+    WHERE id = ? AND user_id = ?
+    ''', (deadline_date, task_id, user_id))
+
+    conn.commit()
+    conn.close()
+    return cursor.rowcount > 0
+
+
+def delete_task(task_id: int, user_id: int):
+    """Удалить задачу"""
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute('''
+    DELETE FROM tasks 
+    WHERE id = ? AND user_id = ?
+    ''', (task_id, user_id))
+
+    conn.commit()
+    conn.close()
+    return cursor.rowcount > 0
+
+
+# TELEGRAM ОБРАБОТЧИКИ
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Начало работы с ботом"""
+    user = update.effective_user
+    user_id = get_or_create_user(
+        str(user.id),
+        user.username,
+        user.first_name,
+        user.last_name
+    )
+
+    keyboard = [
+        [InlineKeyboardButton("➕ Добавить дело", callback_data="add_task")],
+        [InlineKeyboardButton("📋 Список дел", callback_data="list_tasks")],
+        [InlineKeyboardButton("📊 Статистика", callback_data="show_stats")],
+        [InlineKeyboardButton("❓ Помощь", callback_data="show_help")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+
+    welcome = f"""
+👋 Привет, {user.first_name}!
+
+Я — умный помощник для управления задачами. 
+
+Выберите действие:
+"""
+
+    await update.message.reply_text(welcome, reply_markup=reply_markup, parse_mode='HTML')
+    return ConversationHandler.END
+
+
+async def main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Вернуться в главное меню"""
+    query = update.callback_query
+    await query.answer()
+
+    keyboard = [
+        [InlineKeyboardButton("➕ Добавить дело", callback_data="add_task")],
+        [InlineKeyboardButton("📋 Список дел", callback_data="list_tasks")],
+        [InlineKeyboardButton("📊 Статистика", callback_data="show_stats")],
+        [InlineKeyboardButton("❓ Помощь", callback_data="show_help")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+
+    await query.edit_message_text(
+        "🏠 <b>Главное меню</b>\n\nВыберите действие:",
+        reply_markup=reply_markup,
+        parse_mode='HTML'
+    )
+    return ConversationHandler.END
+
+
+async def start_add_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Начать добавление задачи"""
+    query = update.callback_query
+    await query.answer()
+
+    context.user_data.clear()
+
+    await query.edit_message_text(
+        "📝 <b>Добавление новой задачи</b>\n\n"
+        "Напишите название задачи:",
+        parse_mode='HTML'
+    )
+    return WAITING_TASK_TITLE
+
+
+async def receive_task_title(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Получить название задачи"""
+    title = update.message.text.strip()
+
+    if len(title) < 2:
+        await update.message.reply_text(
+            "❌ Название слишком короткое. Попробуйте еще раз:"
+        )
+        return WAITING_TASK_TITLE
+
+    context.user_data['task_title'] = title
+
+    await update.message.reply_text(
+        f"✅ Название: <b>{title}</b>\n\n"
+        "Теперь укажите дату дедлайна в формате <b>ДД.ММ.ГГГГ</b>\n"
+        "Например: <code>25.12.2024</code>\n\n"
+        "Или напишите <b>сегодня</b> или <b>завтра</b>",
+        parse_mode='HTML'
+    )
+    return WAITING_DEADLINE
+
+
+async def receive_deadline(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Получить дедлайн"""
+    deadline_input = update.message.text.strip().lower()
+
+    if deadline_input == 'сегодня':
+        deadline = datetime.now().strftime('%d.%m.%Y')
+    elif deadline_input == 'завтра':
+        deadline = (datetime.now() + timedelta(days=1)).strftime('%d.%m.%Y')
+    else:
+        try:
+            deadline_date = datetime.strptime(deadline_input, '%d.%m.%Y')
+            if deadline_date.date() < datetime.now().date():
+                await update.message.reply_text(
+                    "❌ Дата уже прошла. Укажите будущую дату:"
+                )
+                return WAITING_DEADLINE
+            deadline = deadline_input
+        except ValueError:
+            await update.message.reply_text(
+                "❌ Неверный формат даты. Используйте ДД.ММ.ГГГГ:\n"
+                "Например: <code>25.12.2024</code>",
+                parse_mode='HTML'
+            )
+            return WAITING_DEADLINE
+
+    context.user_data['deadline'] = deadline
+
+    user = update.effective_user
+    user_id = get_or_create_user(str(user.id))
+    categories = get_user_categories(user_id)
+
+    keyboard = []
+    for category in categories:
+        emoji_map = {
+            'Работа': '💼',
+            'Дом': '🏠',
+            'Здоровье': '🏥',
+            'Учеба': '📚',
+            'Развлечения': '🎮'
+        }
+        emoji = emoji_map.get(category['name'], '📁')
+        keyboard.append([
+            InlineKeyboardButton(
+                f"{emoji} {category['name']}",
+                callback_data=f"cat_{category['id']}"
+            )
+        ])
+
+    keyboard.append([InlineKeyboardButton("➕ Добавить категорию", callback_data="add_category")])
+    keyboard.append([InlineKeyboardButton("❌ Отмена", callback_data="cancel")])
+
+    reply_markup = InlineKeyboardMarkup(keyboard)
+
+    await update.message.reply_text(
+        f"📅 Дедлайн: <b>{deadline}</b>\n\n"
+        "Выберите категорию:",
+        reply_markup=reply_markup,
+        parse_mode='HTML'
+    )
+    return WAITING_CATEGORY
+
+
+async def handle_category_selection(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка выбора категории"""
+    query = update.callback_query
+    await query.answer()
+
+    data = query.data
+
+    if data == "add_category":
+        await query.edit_message_text(
+            "📁 <b>Добавление категории</b>\n\n"
+            "Напишите название новой категории:",
+            parse_mode='HTML'
+        )
+        return WAITING_CATEGORY
+
+    elif data == "cancel":
+        await main_menu(update, context)
+        return ConversationHandler.END
+
+    elif data.startswith("cat_"):
+        category_id = int(data.split("_")[1])
+        context.user_data['category_id'] = category_id
+
+        user = update.effective_user
+        user_id = get_or_create_user(str(user.id))
+        categories = get_user_categories(user_id)
+
+        category_name = next(
+            (cat['name'] for cat in categories if cat['id'] == category_id),
+            "Без категории"
+        )
+
+        keyboard = [
+            [
+                InlineKeyboardButton("📅 Раз в день", callback_data="reminder_daily"),
+                InlineKeyboardButton("📆 Раз в неделю", callback_data="reminder_weekly")
+            ],
+            [InlineKeyboardButton("🔕 Без напоминаний", callback_data="reminder_none")],
+            [InlineKeyboardButton("❌ Отмена", callback_data="cancel")]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        await query.edit_message_text(
+            f"📁 Категория: <b>{category_name}</b>\n\n"
+            "Как часто отправлять напоминания?",
+            reply_markup=reply_markup,
+            parse_mode='HTML'
+        )
+        return WAITING_REMINDER
+
+
+async def receive_new_category(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Получить новую категорию"""
+    category_name = update.message.text.strip()
+
+    if len(category_name) < 2:
+        await update.message.reply_text(
+            "❌ Название категории слишком короткое. Попробуйте еще раз:"
+        )
+        return WAITING_CATEGORY
+
+    user = update.effective_user
+    user_id = get_or_create_user(str(user.id))
+    category_id = add_category(user_id, category_name)
+
+    if category_id:
+        context.user_data['category_id'] = category_id
+
+        keyboard = [
+            [
+                InlineKeyboardButton("📅 Раз в день", callback_data="reminder_daily"),
+                InlineKeyboardButton("📆 Раз в неделю", callback_data="reminder_weekly")
+            ],
+            [InlineKeyboardButton("🔕 Без напоминаний", callback_data="reminder_none")],
+            [InlineKeyboardButton("❌ Отмена", callback_data="cancel")]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        await update.message.reply_text(
+            f"✅ Категория <b>{category_name}</b> добавлена!\n\n"
+            "Как часто отправлять напоминания?",
+            reply_markup=reply_markup,
+            parse_mode='HTML'
+        )
+        return WAITING_REMINDER
+    else:
+        await update.message.reply_text(
+            "❌ Ошибка при добавлении категории. Попробуйте еще раз:"
+        )
+        return WAITING_CATEGORY
+
+
+async def handle_reminder_selection(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка выбора частоты напоминаний"""
+    query = update.callback_query
+    await query.answer()
+
+    data = query.data
+
+    if data == "cancel":
+        await main_menu(update, context)
+        return ConversationHandler.END
+
+    reminder_map = {
+        "reminder_daily": "daily",
+        "reminder_weekly": "weekly",
+        "reminder_none": "none"
+    }
+
+    reminder_frequency = reminder_map.get(data, "daily")
+    context.user_data['reminder_frequency'] = reminder_frequency
+
+    user = update.effective_user
+    user_id = get_or_create_user(str(user.id))
+
+    task_id = add_task(
+        user_id=user_id,
+        title=context.user_data['task_title'],
+        deadline=context.user_data['deadline'],
+        category_id=context.user_data['category_id'],
+        reminder_frequency=reminder_frequency
+    )
+
+    categories = get_user_categories(user_id)
+    category_name = next(
+        (cat['name'] for cat in categories if cat['id'] == context.user_data['category_id']),
+        "Без категории"
+    )
+
+    reminder_emoji = {
+        "daily": "📅",
+        "weekly": "📆",
+        "none": "🔕"
+    }.get(reminder_frequency, "📅")
+
+    await query.edit_message_text(
+        f"✅ <b>Задача добавлена!</b>\n\n"
+        f"🆔 ID: <code>{task_id}</code>\n"
+        f"📋 Название: {context.user_data['task_title']}\n"
+        f"📅 Дедлайн: {context.user_data['deadline']}\n"
+        f"📁 Категория: {category_name}\n"
+        f"{reminder_emoji} Напоминания: {'Раз в день' if reminder_frequency == 'daily' else 'Раз в неделю' if reminder_frequency == 'weekly' else 'Нет'}\n\n",
+        parse_mode='HTML'
+    )
+
+    keyboard = [
+        [InlineKeyboardButton("➕ Добавить еще одну задачу", callback_data="add_task")],
+        [InlineKeyboardButton("📋 Список дел", callback_data="list_tasks")],
+        [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+
+    await query.message.reply_text(
+        "Что дальше?",
+        reply_markup=reply_markup
+    )
+
+    return ConversationHandler.END
+
+
+async def show_task_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Показать список задач"""
+    query = update.callback_query
+    await query.answer()
+
+    user = update.effective_user
+    user_id = get_or_create_user(str(user.id))
+
+    tasks = get_user_tasks(user_id, status='active')
+
+    if not tasks:
+        keyboard = [
+            [InlineKeyboardButton("➕ Добавить дело", callback_data="add_task")],
+            [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]
+        ]
+        reply_markup = InlineKeyboardMarkup(keyboard)
+
+        await query.edit_message_text(
+            "🎉 <b>Отличные новости!</b>\n\n"
+            "У вас нет активных задач!\n\n"
+            "Можете отдохнуть или добавить новые задачи.",
+            reply_markup=reply_markup,
+            parse_mode='HTML'
+        )
+        return ConversationHandler.END
+
+    today = datetime.now().date()
+    message = "📋 <b>СПИСОК ВАШИХ ДЕЛ</b>\n\n"
+    message += f"Всего задач: {len(tasks)}\n"
+    message += "─" * 30 + "\n\n"
+
+    def get_urgency_emoji(deadline_str):
+        if not deadline_str:
+            return "📌"
+
+        try:
+            deadline = datetime.strptime(deadline_str, '%Y-%m-%d').date()
+            days_left = (deadline - today).days
+
+            if days_left < 0:
+                return "🔥 ПРОСРОЧЕНО"
+            elif days_left == 0:
+                return "⚠️ СЕГОДНЯ"
+            elif days_left <= 3:
+                return "🚨"
+            elif days_left <= 7:
+                return "📅"
+            else:
+                return "📌"
+        except:
+            return "📌"
+
+    overdue = []
+    today_tasks = []
+    urgent = []
+    soon = []
+    later = []
+    no_deadline = []
+
+    for task in tasks:
+        if not task['deadline']:
+            no_deadline.append(task)
+            continue
+
+        try:
+            deadline = datetime.strptime(task['deadline'], '%Y-%m-%d').date()
+            days_left = (deadline - today).days
+
+            if days_left < 0:
+                overdue.append(task)
+            elif days_left == 0:
+                today_tasks.append(task)
+            elif days_left <= 3:
+                urgent.append(task)
+            elif days_left <= 7:
+                soon.append(task)
+            else:
+                later.append(task)
+        except:
+            no_deadline.append(task)
+
+    all_groups = [
+        ("🔥 ПРОСРОЧЕННЫЕ", overdue, True),
+        ("⚠️ НА СЕГОДНЯ", today_tasks, False),
+        ("🚨 СРОЧНО (1-3 дня)", urgent, False),
+        ("📅 СКОРО (4-7 дней)", soon, False),
+        ("📌 БЛИЖАЙШЕЕ ВРЕМЯ", later, False),
+        ("📌 БЕЗ ДЕДЛАЙНА", no_deadline, False)
+    ]
+
+    task_number = 1
+    task_mapping = {}
+
+    for group_name, group_tasks, highlight in all_groups:
+        if group_tasks:
+            if highlight:
+                message += f"<b>{group_name}</b>\n"
+            else:
+                message += f"{group_name}\n"
+
+            for task in group_tasks:
+                emoji = get_urgency_emoji(task['deadline'])
+
+                if task['deadline']:
+                    deadline_date = datetime.strptime(task['deadline'], '%Y-%m-%d')
+                    deadline_str = deadline_date.strftime('%d.%m.%Y')
+                else:
+                    deadline_str = "Нет дедлайна"
+
+                message += f"\n{task_number}. {emoji} <b>{task['title']}</b>\n"
+                message += f"   📅 <i>{deadline_str}</i>\n"
+                message += f"   📁 {task['category']}\n"
+
+                task_mapping[task_number] = task['id']
+                task_number += 1
+
+            message += "\n"
+
+    message += "─" * 30 + "\n"
+    message += "📝 <b>Напишите номер задачи для действий:</b>"
+
+    keyboard = [
+        [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]
+    ]
+
+    if len(tasks) > 10:
+        keyboard.insert(0, [
+            InlineKeyboardButton("⬅️ Назад", callback_data="page_prev"),
+            InlineKeyboardButton("Вперед ➡️", callback_data="page_next")
+        ])
+
+    reply_markup = InlineKeyboardMarkup(keyboard)
+
+    await query.edit_message_text(
+        message,
+        reply_markup=reply_markup,
+        parse_mode='HTML'
+    )
+
+    context.user_data['task_mapping'] = task_mapping
+    context.user_data['current_tasks'] = tasks
+
+    return SELECTING_TASK_ACTION
+
+
+async def handle_task_selection(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка выбора номера задачи"""
+    try:
+        task_number = int(update.message.text.strip())
+
+        if 'task_mapping' not in context.user_data:
+            await update.message.reply_text(
+                "❌ Список задач устарел. Пожалуйста, откройте список заново."
+            )
+            return SELECTING_TASK_ACTION
+
+        task_mapping = context.user_data['task_mapping']
+
+        if task_number not in task_mapping:
+            await update.message.reply_text(
+                f"❌ Задачи с номером {task_number} нет в списке. "
+                f"Введите число от 1 до {len(task_mapping)}:"
+            )
+            return SELECTING_TASK_ACTION
+
+        task_id = task_mapping[task_number]
+        context.user_data['selected_task_id'] = task_id
+
+        tasks = context.user_data['current_tasks']
+        selected_task = next((t for t in tasks if t['id'] == task_id), None)
+
+        if selected_task:
+            if selected_task['deadline']:
+                deadline_date = datetime.strptime(selected_task['deadline'], '%Y-%m-%d')
+                deadline_str = deadline_date.strftime('%d.%m.%Y')
+            else:
+                deadline_str = "Нет дедлайна"
+
+            emoji = "🔥" if deadline_str == "ПРОСРОЧЕНО" else "⚠️" if "СЕГОДНЯ" in deadline_str else "📌"
+
+            message = f"{emoji} <b>Задача #{task_number}</b>\n\n"
+            message += f"📋 <b>{selected_task['title']}</b>\n"
+            message += f"📅 Дедлайн: {deadline_str}\n"
+            message += f"📁 Категория: {selected_task['category']}\n"
+            message += f"⏰ Создана: {selected_task['created_at'][:10]}\n\n"
+            message += "Выберите действие:"
+
+            keyboard = [
+                [
+                    InlineKeyboardButton("✅ Выполнено", callback_data=f"complete_{task_id}"),
+                    InlineKeyboardButton("📅 Сменить дедлайн", callback_data=f"change_deadline_{task_id}")
+                ],
+                [InlineKeyboardButton("🗑️ Удалить", callback_data=f"delete_{task_id}")],
+                [InlineKeyboardButton("🔙 Назад к списку", callback_data="list_tasks")]
+            ]
+            reply_markup = InlineKeyboardMarkup(keyboard)
+
+            await update.message.reply_text(
+                message,
+                reply_markup=reply_markup,
+                parse_mode='HTML'
+            )
+
+        return SELECTING_TASK_ACTION
+
+    except ValueError:
+        await update.message.reply_text(
+            "❌ Пожалуйста, введите номер задачи (цифру):"
+        )
+        return SELECTING_TASK_ACTION
+
+
+async def handle_task_action(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка действий с задачей"""
+    query = update.callback_query
+    await query.answer()
+
+    data = query.data
+
+    if data == "list_tasks":
+        await show_task_list(update, context)
+        return SELECTING_TASK_ACTION
+
+    elif data.startswith("complete_"):
+        task_id = int(data.split("_")[1])
+        user = update.effective_user
+        user_id = get_or_create_user(str(user.id))
+
+        if update_task_status(task_id, user_id):
+            await query.edit_message_text(
+                f"✅ <b>Задача выполнена!</b>\n\n"
+                f"Отличная работа! 🎉\n\n"
+                f"📊 /stats - Посмотреть статистику\n"
+                f"📋 /list - Другие задачи",
+                parse_mode='HTML'
+            )
+        else:
+            await query.answer("❌ Ошибка: задача не найдена", show_alert=True)
+
+        await asyncio.sleep(2)
+        await show_task_list(update, context)
+        return SELECTING_TASK_ACTION
+
+    elif data.startswith("delete_"):
+        task_id = int(data.split("_")[1])
+        user = update.effective_user
+        user_id = get_or_create_user(str(user.id))
+
+        if delete_task(task_id, user_id):
+            await query.edit_message_text(
+                f"🗑️ <b>Задача удалена</b>\n\n"
+                f"Задача успешно удалена из списка.",
+                parse_mode='HTML'
+            )
+        else:
+            await query.answer("❌ Ошибка: задача не найдена", show_alert=True)
+
+        await asyncio.sleep(2)
+        await show_task_list(update, context)
+        return SELECTING_TASK_ACTION
+
+    elif data.startswith("change_deadline_"):
+        task_id = int(data.split("_")[2])
+        context.user_data['changing_task_id'] = task_id
+
+        await query.edit_message_text(
+            "📅 <b>Изменение дедлайна</b>\n\n"
+            "Введите новую дату дедлайна в формате <b>ДД.ММ.ГГГГ</b>\n"
+            "Например: <code>25.12.2024</code>\n\n"
+            "Или напишите <b>сегодня</b> или <b>завтра</b>",
+            parse_mode='HTML'
+        )
+        return WAITING_NEW_DEADLINE
+
+
+async def receive_new_deadline(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Получить новый дедлайн для задачи"""
+    new_deadline_input = update.message.text.strip().lower()
+
+    if new_deadline_input == 'сегодня':
+        new_deadline = datetime.now().strftime('%d.%m.%Y')
+    elif new_deadline_input == 'завтра':
+        new_deadline = (datetime.now() + timedelta(days=1)).strftime('%d.%m.%Y')
+    else:
+        try:
+            datetime.strptime(new_deadline_input, '%d.%m.%Y')
+            new_deadline = new_deadline_input
+        except ValueError:
+            await update.message.reply_text(
+                "❌ Неверный формат даты. Используйте ДД.ММ.ГГГГ:\n"
+                "Например: <code>25.12.2024</code>",
+                parse_mode='HTML'
+            )
+            return WAITING_NEW_DEADLINE
+
+    task_id = context.user_data.get('changing_task_id')
+    user = update.effective_user
+    user_id = get_or_create_user(str(user.id))
+
+    if task_id and update_task_deadline(task_id, user_id, new_deadline):
+        await update.message.reply_text(
+            f"✅ <b>Дедлайн обновлен!</b>\n\n"
+            f"Новый дедлайн: {new_deadline}\n\n"
+            f"📋 Возвращаюсь к списку задач...",
+            parse_mode='HTML'
+        )
+
+        await asyncio.sleep(1)
+
+        query = update.callback_query
+        if query:
+            await show_task_list(update, context)
+        else:
+            keyboard = [[InlineKeyboardButton("📋 Список дел", callback_data="list_tasks")]]
+            reply_markup = InlineKeyboardMarkup(keyboard)
+            await update.message.reply_text(
+                "Нажмите кнопку для просмотра списка:",
+                reply_markup=reply_markup
+            )
+
+        return SELECTING_TASK_ACTION
+    else:
+        await update.message.reply_text(
+            "❌ Ошибка при обновлении дедлайна. Попробуйте еще раз:"
+        )
+        return WAITING_NEW_DEADLINE
+
+
+async def show_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Показать статистику"""
+    query = update.callback_query
+    await query.answer()
+
+    user = update.effective_user
+    user_id = get_or_create_user(str(user.id))
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    # Общая статистика
+    cursor.execute('''
+    SELECT 
+        COUNT(*) as total,
+        SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) as completed,
+        SUM(CASE WHEN deadline < date('now') AND status = 'active' THEN 1 ELSE 0 END) as overdue
+    FROM tasks 
+    WHERE user_id = ?
+    ''', (user_id,))
+
+    total, completed, overdue = cursor.fetchone()
+    total = total or 0
+    completed = completed or 0
+    overdue = overdue or 0
+
+    # Статистика по категориям
+    cursor.execute('''
+    SELECT 
+        c.name,
+        COUNT(t.id) as total,
+        SUM(CASE WHEN t.status = 'done' THEN 1 ELSE 0 END) as completed
+    FROM categories c
+    LEFT JOIN tasks t ON c.id = t.category_id AND t.user_id = c.user_id
+    WHERE c.user_id = ?
+    GROUP BY c.id, c.name
+    HAVING COUNT(t.id) > 0
+    ORDER BY COUNT(t.id) DESC
+    ''', (user_id,))
+
+    categories_stats = []
+    for row in cursor.fetchall():
+        name, cat_total, cat_completed = row
+        if cat_total > 0:
+            rate = cat_completed / cat_total if cat_total > 0 else 0
+            categories_stats.append({
+                'name': name,
+                'total': cat_total,
+                'completed': cat_completed,
+                'rate': rate
+            })
+
+    conn.close()
+
+    completion_rate = completed / total * 100 if total > 0 else 0
+
+    message = "📊 <b>СТАТИСТИКА</b>\n\n"
+    message += "📈 <b>Общая статистика:</b>\n"
+    message += f"   Всего задач: {total}\n"
+    message += f"   Выполнено: {completed}\n"
+    message += f"   Активные: {total - completed}\n"
+    message += f"   Просрочено: {overdue}\n"
+    message += f"   Успешность: {completion_rate:.1f}%\n\n"
+
+    progress = int(completion_rate / 10)
+    bar = "█" * progress + "░" * (10 - progress)
+    message += f"   Прогресс: [{bar}]\n\n"
+
+    if categories_stats:
+        message += "📁 <b>По категориям:</b>\n"
+        for stat in categories_stats[:5]:
+            cat_progress = int(stat['rate'] * 10)
+            cat_bar = "█" * cat_progress + "░" * (10 - cat_progress)
+            message += f"   {stat['name']}: {cat_bar} {stat['rate'] * 100:.0f}%\n"
+
+    message += "\n💡 <b>РЕКОМЕНДАЦИИ:</b>\n"
+    if overdue > 0:
+        message += f"   • У вас {overdue} просроченных задач\n"
+    if completion_rate < 50:
+        message += "   • Ставьте более реалистичные сроки\n"
+    elif completion_rate > 80:
+        message += "   • Отличная продуктивность! 🎉\n"
+    else:
+        message += "   • Продолжайте в том же духе!\n"
+
+    keyboard = [
+        [InlineKeyboardButton("📋 Список дел", callback_data="list_tasks")],
+        [InlineKeyboardButton("➕ Добавить дело", callback_data="add_task")],
+        [InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+
+    await query.edit_message_text(
+        message,
+        reply_markup=reply_markup,
+        parse_mode='HTML'
+    )
+
+
+async def show_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Показать помощь"""
+    query = update.callback_query
+    await query.answer()
+
+    help_text = """
+🤖 <b>ПОМОЩЬ ПО ИСПОЛЬЗОВАНИЮ</b>
+
+<b>📝 КАК ДОБАВИТЬ ЗАДАЧУ:</b>
+1. Нажмите "➕ Добавить дело"
+2. Напишите название задачи
+3. Укажите дату дедлайна (ДД.ММ.ГГГГ)
+4. Выберите категорию или создайте новую
+5. Выберите частоту напоминаний
+
+<b>📋 РАБОТА СО СПИСКОМ:</b>
+• Задачи сортируются по срочности
+• Номера слева соответствуют задачам
+• Для действий с задачей введите её номер
+• Затем выберите действие: выполнить, изменить дедлайн или удалить
+
+<b>🎯 ПРИОРИТЕТЫ:</b>
+🔥 ПРОСРОЧЕНО - дедлайн уже прошел
+⚠️ СЕГОДНЯ - дедлайн сегодня
+🚨 - осталось 1-3 дня
+📅 - осталось 4-7 дней
+📌 - более 7 дней или без дедлайна
+
+<b>📊 СТАТИСТИКА:</b>
+Показывает вашу продуктивность, прогресс по категориям и дает рекомендации
+
+<b>⚡ БЫСТРЫЕ КОМАНДЫ:</b>
+/start - Главное меню
+/cancel - Отмена текущего действия
+    """
+
+    keyboard = [[InlineKeyboardButton("🏠 Главное меню", callback_data="main_menu")]]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+
+    await query.edit_message_text(
+        help_text,
+        reply_markup=reply_markup,
+        parse_mode='HTML'
+    )
+
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Отмена текущего действия"""
+    await update.message.reply_text(
+        "Действие отменено. Возвращаюсь в главное меню..."
+    )
+    await main_menu(update, context)
+    return ConversationHandler.END
+
+
+# ЗАПУСК БОТА
+def run_bot():
+    application = Application.builder().token(TELEGRAM_TOKEN).build()
+
+    conv_handler = ConversationHandler(
+        entry_points=[
+            CallbackQueryHandler(start_add_task, pattern="^add_task$"),
+            CallbackQueryHandler(show_task_list, pattern="^list_tasks$"),
+            CallbackQueryHandler(handle_task_action, pattern="^(complete_|delete_|change_deadline_)"),
+            CallbackQueryHandler(handle_category_selection, pattern="^(cat_|add_category|cancel)$"),
+            CallbackQueryHandler(handle_reminder_selection, pattern="^(reminder_|cancel)"),
+            CallbackQueryHandler(show_stats, pattern="^show_stats$"),
+            CallbackQueryHandler(show_help, pattern="^show_help$"),
+            CallbackQueryHandler(main_menu, pattern="^main_menu$")
+        ],
+        states={
+            WAITING_TASK_TITLE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_task_title)
+            ],
+            WAITING_DEADLINE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_deadline)
+            ],
+            WAITING_CATEGORY: [
+                CallbackQueryHandler(handle_category_selection, pattern="^(cat_|add_category|cancel)$"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_new_category)
+            ],
+            WAITING_REMINDER: [
+                CallbackQueryHandler(handle_reminder_selection, pattern="^(reminder_|cancel)")
+            ],
+            SELECTING_TASK_ACTION: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, handle_task_selection),
+                CallbackQueryHandler(handle_task_action)
+            ],
+            WAITING_NEW_DEADLINE: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, receive_new_deadline)
+            ]
+        },
+        fallbacks=[
+            CommandHandler("cancel", cancel),
+            CommandHandler("start", start),
+            CallbackQueryHandler(main_menu, pattern="^main_menu$")
+        ],
+        allow_reentry=True
+    )
+
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("cancel", cancel))
+    application.add_handler(conv_handler)
+
+    application.run_polling()
+
+
+# ОСНОВНОЙ ЗАПУСК
+if __name__ == "__main__":
+    import asyncio
+
+    init_db()
+
+    if TELEGRAM_AVAILABLE:
+        run_bot()
